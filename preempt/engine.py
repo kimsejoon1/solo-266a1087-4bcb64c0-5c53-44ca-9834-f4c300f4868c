@@ -34,10 +34,13 @@ from .model import (
     DrainRequest,
     Drill,
     EmergencyState,
+    PageTransfer,
     Partition,
     Pod,
     PodState,
     Priority,
+    TransferState,
+    TransferStep,
     ValidationError,
     _as_float,
     _as_int,
@@ -52,8 +55,10 @@ class DrillEngine:
         self.partitions: dict[int, Partition] = {}
         self.pods: dict[str, Pod] = {}
         self.drills: dict[str, Drill] = {}
+        self.transfers: dict[str, PageTransfer] = {}
         self._drill_counter = itertools.count(1)
         self._pod_counter = itertools.count(1)
+        self._transfer_counter = itertools.count(1)
         self.default_stop_seconds = default_stop_seconds
 
     # ---------------------------------------------------------------- setup
@@ -147,7 +152,7 @@ class DrillEngine:
             return pod
 
     def reset(self) -> None:
-        """Clear drills and restore every low-priority pod's resources."""
+        """Clear drills/transfers and restore the seeded node state."""
         with self._lock:
             for drill in self.drills.values():
                 if drill.finished_at is None:
@@ -157,6 +162,10 @@ class DrillEngine:
                             pod.state = PodState.RUNNING
             self.drills.clear()
             self._drill_counter = itertools.count(1)
+            # Unfinished transfers never changed anything that cannot be
+            # reconstructed: reset restores every partition's seed capacity.
+            self.transfers.clear()
+            self._transfer_counter = itertools.count(1)
             for pod in list(self.pods.values()):
                 if pod.launched_by_drill is not None:
                     part = self.partitions[pod.numa_partition]
@@ -170,6 +179,8 @@ class DrillEngine:
                 pod.stop_seconds = pod.seed_stop_seconds
                 pod.will_succeed = pod.seed_will_succeed
             for part in self.partitions.values():
+                part.total_cores = part.seed_total_cores
+                part.total_hugepages = part.seed_total_hugepages
                 part.cores_in_use = 0
                 part.hugepages_in_use = 0
                 for pod in self.pods.values():
@@ -187,11 +198,45 @@ class DrillEngine:
             self._advance(now)
             return {
                 "now": now,
-                "partitions": [p.to_dict() for p in self._sorted_partitions()],
+                "partitions": [self._partition_view(p) for p in self._sorted_partitions()],
                 "pods": [p.to_dict() for p in self._sorted_pods()],
                 "drills": [d.to_public_dict(now) for d in self._sorted_drills()],
+                "transfers": [t.to_public_dict(now) for t in self._sorted_transfers()],
                 "has_active_drill": any(d.finished_at is None for d in self.drills.values()),
+                "active_transfer": self._active_transfer_view(now),
             }
+
+    def _partition_view(self, part: Partition) -> dict:
+        data = part.to_dict()
+        data["outgoing_hugepages"] = self._outgoing_hugepages(part.index)
+        data["incoming_hugepages"] = self._incoming_hugepages(part.index)
+        return data
+
+    def _outgoing_hugepages(self, partition_index: int) -> int:
+        """Pages still inside this source but promised to an in-flight transfer.
+
+        Only the removing phase counts: while waiting for the remove receipt
+        the pages are still in the partition's capacity yet may not be
+        scheduled by a new drill.  Once the remove receipt confirms, the
+        capacity has already been deducted and counting them again would
+        double-subtract.
+        """
+        return sum(
+            t.hugepages for t in self.transfers.values()
+            if t.finished_at is None and t.source_partition == partition_index
+            and t.state == TransferState.REMOVING
+        )
+
+    def _incoming_hugepages(self, partition_index: int) -> int:
+        """Pages still on the way to this target; not in headroom yet."""
+        return sum(
+            t.hugepages for t in self.transfers.values()
+            if t.finished_at is None and t.target_partition == partition_index
+        )
+
+    def _active_transfer_view(self, now: float) -> dict | None:
+        active = next((t for t in self.transfers.values() if t.finished_at is None), None)
+        return active.to_public_dict(now) if active is not None else None
 
     def _sorted_partitions(self) -> list[Partition]:
         return sorted(self.partitions.values(), key=lambda p: p.index)
@@ -203,6 +248,10 @@ class DrillEngine:
     def _sorted_drills(self) -> list[Drill]:
         return sorted(self.drills.values(),
                       key=lambda d: int(d.drill_id.rsplit("-", 1)[1]))
+
+    def _sorted_transfers(self) -> list[PageTransfer]:
+        return sorted(self.transfers.values(),
+                      key=lambda t: int(t.transfer_id.rsplit("-", 1)[1]))
 
     def _require_pod(self, uid: str) -> Pod:
         pod = self.pods.get(str(uid))
@@ -261,11 +310,22 @@ class DrillEngine:
         released_pages = sum(p.hugepages for p in pods)
         remaining_cores = part.free_cores + released_cores
         remaining_pages = part.free_hugepages + released_pages
+        # Pages promised by an in-flight transfer out of this partition must
+        # stay available for the simulated kernel remove; a new drill cannot
+        # schedule them and must wait for the transfer to finish.
+        outgoing = self._outgoing_hugepages(part_index)
+        schedulable_pages = remaining_pages - outgoing
         if remaining_cores < need_cores:
             raise ValidationError(
                 f"停机后分区剩余 {remaining_cores} 核，不足紧急 Pod所需的 {need_cores} 核"
             )
-        if remaining_pages < need_hugepages:
+        if schedulable_pages < need_hugepages:
+            if outgoing > 0:
+                raise ValidationError(
+                    f"分区 {part_index} 有 {outgoing} 个大页正在调出，"
+                    f"停机后可用 {schedulable_pages} 大页，不足 {need_hugepages} 大页；"
+                    "请等候该笔调拨结束（来源区新演练需等候）"
+                )
             raise ValidationError(
                 f"停机后分区剩余 {remaining_pages} 大页，不足紧急 Pod 所需的 {need_hugepages} 大页"
             )
@@ -278,6 +338,8 @@ class DrillEngine:
             "max_redrain_seconds": max_redrain,
             "remaining_cores_after": remaining_cores,
             "remaining_hugepages_after": remaining_pages,
+            "outgoing_hugepages": outgoing,
+            "schedulable_hugepages_after": schedulable_pages,
             "need_cores": need_cores,
             "need_hugepages": need_hugepages,
             "partition_free_cores": part.free_cores,
@@ -327,18 +389,112 @@ class DrillEngine:
             self.prune()
             return drill
 
+    # ------------------------------------------------------- hugepage transfer
+    def start_transfer(self, source_partition, target_partition, hugepages,
+                       remove_seconds, remove_will_succeed,
+                       add_seconds, add_will_succeed) -> PageTransfer:
+        """Begin moving a batch of 2 MiB huge pages between NUMA partitions.
+
+        Only one transfer runs at a time.  The source must have enough *free*
+        pages for the batch while still reserving the huge pages an accepted
+        drill needs (its emergency pod launches only when every stop
+        succeeds, so the drill's required pages stay reserved).  The source
+        capacity is only touched once the simulated remove receipt confirms;
+        the target capacity grows only when the add receipt confirms.
+        """
+        with self._lock:
+            now = self.now()
+            self._advance(now)
+            if any(t.finished_at is None for t in self.transfers.values()):
+                raise ValidationError("已有一笔大页调拨尚未结束，请等回执到齐后再发起")
+
+            source_index = _as_int(source_partition, "来源 NUMA 分区", minimum=0)
+            target_index = _as_int(target_partition, "目标 NUMA 分区", minimum=0)
+            amount = _as_int(hugepages, "调拨大页数", minimum=1)
+            remove_seconds = _as_float(remove_seconds, "模拟内核减页耗时", 0.0, 3600.0)
+            add_seconds = _as_float(add_seconds, "模拟内核加页耗时", 0.0, 3600.0)
+            if not isinstance(remove_will_succeed, bool):
+                raise ValidationError("减页成败标记必须是布尔值")
+            if not isinstance(add_will_succeed, bool):
+                raise ValidationError("加页成败标记必须是布尔值")
+            if source_index == target_index:
+                raise ValidationError("来源分区与目标分区不能相同")
+            source = self.partitions.get(source_index)
+            if source is None:
+                raise ValidationError(f"来源 NUMA 分区 {source_index} 不存在")
+            target = self.partitions.get(target_index)
+            if target is None:
+                raise ValidationError(f"目标 NUMA 分区 {target_index} 不存在")
+
+            # Pages that an accepted source drill still needs must remain free.
+            active_source_drill = next(
+                (d for d in self.drills.values()
+                 if d.finished_at is None and d.partition_index == source_index),
+                None,
+            )
+            reserved = (active_source_drill.need_hugepages
+                        if active_source_drill is not None else 0)
+            available = source.free_hugepages - reserved
+            if amount > available:
+                detail = (f"；已受理的演练还需预留 {reserved} 大页"
+                          if reserved > 0 else "")
+                raise ValidationError(
+                    f"来源分区 {source_index} 当前空闲 {source.free_hugepages} 大页"
+                    f"{detail}，可调出 {max(available, 0)} 大页，"
+                    f"无法调出 {amount} 大页"
+                )
+
+            transfer_id = f"transfer-{next(self._transfer_counter):03d}"
+            remove_step = TransferStep(
+                kind="remove",
+                accept_at=now,
+                finish_at=now + remove_seconds,
+                will_succeed=remove_will_succeed,
+                issued=True,                    # remove signal issued at start
+            )
+            # The add signal is only issued after a successful remove receipt,
+            # but its due time is precomputed like the drill stop receipts.
+            add_step = TransferStep(
+                kind="add",
+                accept_at=now + remove_seconds,
+                finish_at=now + remove_seconds + add_seconds,
+                will_succeed=add_will_succeed,
+            )
+            transfer = PageTransfer(
+                transfer_id=transfer_id,
+                source_partition=source_index,
+                target_partition=target_index,
+                hugepages=amount,
+                remove_step=remove_step,
+                add_step=add_step,
+                started_at=now,
+            )
+            self.transfers[transfer_id] = transfer
+            self._advance(now)                      # issue the remove signal now
+            self.prune()
+            return transfer
+
     # ------------------------------------------------------- event machinery
     def _advance(self, now: float) -> None:
-        """Process issue/finish events up to `now`, in chronological order."""
+        """Process issue/finish events up to `now`, in chronological order.
+
+        Drill receipts and transfer receipts share one timeline, so
+        interleaved receipts settle strictly by their simulated due times.
+        """
         while True:
             event = self._next_event(now)
             if event is None:
                 break
-            when, kind, drill, request = event
-            if kind == "issue":
-                self._issue(drill, request)
+            when, family, kind, owner, item = event
+            if family == "drill":
+                if kind == "issue":
+                    self._issue(owner, item)
+                else:
+                    self._receive(owner, item, when)
+            elif kind == "issue":
+                item.issued = True
             else:
-                self._receive(drill, request, when)
+                self._receive_transfer_step(owner, item, when)
 
         for drill in self.drills.values():
             if drill.finished_at is None and not self._has_pending(drill):
@@ -356,13 +512,31 @@ class DrillEngine:
                 if when > now + 1e-9:
                     continue
                 kind = "finish" if request.issued else "issue"
-                key = (when, 0 if kind == "issue" else 1, drill.drill_id, request.pod_uid)
+                key = (when, 0 if kind == "issue" else 1, "drill",
+                       drill.drill_id, request.pod_uid)
                 if best is None or key < best[0]:
-                    best = (key, drill, request, when, kind)
+                    best = (key, "drill", kind, drill, request)
+        for transfer in self.transfers.values():
+            if transfer.finished_at is not None:
+                continue
+            for step in (transfer.remove_step, transfer.add_step):
+                if step.skipped or step.delivered:
+                    continue
+                # The add signal is only issued after the remove receipt.
+                if step.kind == "add" and not step.issued:
+                    continue
+                when = step.finish_at if step.issued else step.accept_at
+                if when > now + 1e-9:
+                    continue
+                kind = "finish" if step.issued else "issue"
+                key = (when, 0 if kind == "issue" else 1, "transfer",
+                       transfer.transfer_id, step.kind)
+                if best is None or key < best[0]:
+                    best = (key, "transfer", kind, transfer, step)
         if best is None:
             return None
-        _, drill, request, when, kind = best
-        return when, kind, drill, request
+        key, family, kind, owner, item = best
+        return key[0], family, kind, owner, item
 
     @staticmethod
     def _has_pending(drill: Drill) -> bool:
@@ -438,9 +612,87 @@ class DrillEngine:
         drill.emergency_state = EmergencyState.RUNNING
         drill.note = "全部停机成功，紧急 Pod 已启动"
 
+    # ----------------------------------------------------- transfer receipts
+    def _receive_transfer_step(self, transfer: PageTransfer,
+                               step: TransferStep, when: float) -> None:
+        if step.kind == "remove":
+            self._receive_remove(transfer, step, when)
+        else:
+            self._receive_add(transfer, step, when)
+
+    def _receive_remove(self, transfer: PageTransfer,
+                        step: TransferStep, when: float) -> None:
+        source = self.partitions[transfer.source_partition]
+        step.delivered = True
+        step.delivered_at = when
+        if not step.will_succeed:
+            step.receipt_note = "减页回执：失败，来源容量未扣减"
+            self._fail_transfer(
+                transfer, when,
+                f"来源分区 {transfer.source_partition} 减页回执失败；"
+                "两区容量保持原样，加页不再发起",
+            )
+            return
+        # Defensive guard: admission reserved these pages, so this must hold.
+        if source.free_hugepages < transfer.hugepages:
+            step.will_succeed = False
+            step.receipt_note = "减页回执：失败，来源空闲大页不足"
+            self._fail_transfer(
+                transfer, when,
+                f"来源分区 {transfer.source_partition} 空闲大页不足，减页失败；"
+                "两区容量保持原样",
+            )
+            return
+        # Source confirm: deduct the capacity now, then issue target add.
+        source.total_hugepages -= transfer.hugepages
+        step.receipt_note = "减页回执：成功，来源容量已扣减"
+        transfer.state = TransferState.ADDING
+        transfer.note = (f"来源分区 {transfer.source_partition} 已确认减页 "
+                         f"{transfer.hugepages} 大页，正在发起目标分区加页")
+        transfer.add_step.issued = True
+        transfer.add_step.accept_at = when
+
+    def _receive_add(self, transfer: PageTransfer,
+                     step: TransferStep, when: float) -> None:
+        step.delivered = True
+        step.delivered_at = when
+        source = self.partitions[transfer.source_partition]
+        target = self.partitions[transfer.target_partition]
+        if not step.will_succeed:
+            step.receipt_note = "加页回执：失败，已把大页返还来源分区"
+            # Any failure restores both partitions' original capacities:
+            # give the deducted pages straight back to the source.
+            source.total_hugepages += transfer.hugepages
+            transfer.state = TransferState.FAILED
+            transfer.finished_at = when
+            transfer.note = (
+                f"目标分区 {transfer.target_partition} 加页回执失败；"
+                f"已向来源分区 {transfer.source_partition} 返还 "
+                f"{transfer.hugepages} 大页，两区恢复原容量"
+            )
+            return
+        target.total_hugepages += transfer.hugepages
+        step.receipt_note = "加页回执：成功，目标调度余量已增加"
+        transfer.state = TransferState.SUCCEEDED
+        transfer.finished_at = when
+        transfer.note = (
+            f"调拨完成：{transfer.hugepages} 个 2 MiB 大页已从分区 "
+            f"{transfer.source_partition} 调入分区 {transfer.target_partition}，"
+            "目标确认后计入调度余量"
+        )
+
+    def _fail_transfer(self, transfer: PageTransfer, when: float, reason: str) -> None:
+        # The add step never runs after a failed/skipped remove.
+        transfer.add_step.issued = False
+        transfer.add_step.skipped = True
+        transfer.add_step.receipt_note = "减页失败，加页未发起"
+        transfer.state = TransferState.FAILED
+        transfer.finished_at = when
+        transfer.note = reason
+
     # --------------------------------------------------------------- cleanup
     def prune(self) -> None:
-        """Keep an active drill plus the most recent finished ones."""
+        """Keep an active object plus the most recent finished ones."""
         with self._lock:
             finished = sorted(
                 (d for d in self.drills.values() if d.finished_at is not None),
@@ -448,3 +700,9 @@ class DrillEngine:
             )
             for drill in finished[:-20]:
                 del self.drills[drill.drill_id]
+            finished_transfers = sorted(
+                (t for t in self.transfers.values() if t.finished_at is not None),
+                key=lambda t: int(t.transfer_id.rsplit("-", 1)[1]),
+            )
+            for transfer in finished_transfers[:-20]:
+                del self.transfers[transfer.transfer_id]

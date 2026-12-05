@@ -63,6 +63,61 @@
       <div id="pod-groups"></div>
     </section>
 
+    <section class="card" id="transfer-card">
+      <h2><span class="step">2b</span> NUMA 大页调拨（2 MiB）</h2>
+      <p class="hint">一笔调拨同时只处理一笔。来源只能减去当时空闲、且为已受理演练留够之后的大页；来源确认减页后才发起目标加页，目标确认后才计入调度余量。任一步失败都恢复两区原容量。</p>
+      <form id="transfer-form" autocomplete="off">
+        <div class="field-grid">
+          <label class="field">
+            <span>来源分区</span>
+            <select id="transfer-source" name="source_partition" required></select>
+          </label>
+          <label class="field">
+            <span>目标分区</span>
+            <select id="transfer-target" name="target_partition" required></select>
+          </label>
+          <label class="field">
+            <span>调拨大页数</span>
+            <input id="transfer-pages" name="hugepages" type="number" min="1" step="1" value="2" required>
+          </label>
+        </div>
+        <div class="field-grid" style="margin-top:12px">
+          <label class="field">
+            <span>模拟内核减页耗时（秒）</span>
+            <input id="remove-seconds" name="remove_seconds" type="number" min="0" step="0.5" value="3" required>
+          </label>
+          <label class="field">
+            <span>减页成败</span>
+            <select id="remove-outcome" name="remove_will_succeed">
+              <option value="true" selected>成功</option>
+              <option value="false">失败</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>模拟内核加页耗时（秒）</span>
+            <input id="add-seconds" name="add_seconds" type="number" min="0" step="0.5" value="3" required>
+          </label>
+          <label class="field">
+            <span>加页成败</span>
+            <select id="add-outcome" name="add_will_succeed">
+              <option value="true" selected>成功</option>
+              <option value="false">失败</option>
+            </select>
+          </label>
+        </div>
+        <div id="transfer-preview" class="plan-preview" aria-live="polite">填写后显示可调出余量与校验结果。</div>
+        <div class="form-actions">
+          <button id="transfer-btn" type="submit" class="btn btn-transfer">开始大页调拨</button>
+          <span class="hint" id="transfer-hint"></span>
+        </div>
+      </form>
+    </section>
+
+    <section class="card wide" id="transfer-progress-card">
+      <h2>调拨进度</h2>
+      <div id="transfer-progress" class="progress-empty">尚未发起大页调拨。</div>
+    </section>
+
     <section class="card wide" id="progress-card">
       <h2><span class="step">3</span> 停机进度与分区余量</h2>
       <div id="drill-progress" class="progress-empty">尚未发起演练。</div>
@@ -74,8 +129,11 @@
     </section>
 
     <section class="card wide" id="history-card">
-      <h2>演练记录</h2>
+      <h2>演练与调拨记录</h2>
+      <h3 class="history-sub">抢占演练</h3>
       <div id="drill-history" class="history-empty">还没有演练记录。</div>
+      <h3 class="history-sub" style="margin-top:18px">大页调拨</h3>
+      <div id="transfer-history" class="history-empty">还没有调拨记录。</div>
     </section>
   </main>
 

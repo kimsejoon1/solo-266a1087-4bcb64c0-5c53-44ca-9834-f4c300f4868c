@@ -108,6 +108,23 @@ def create_app(engine: DrillEngine | None = None) -> Flask:
             "state": engine.snapshot(),
         }), 201
 
+    @app.post("/api/transfers")
+    def api_start_transfer():
+        data = _payload()
+        transfer = engine.start_transfer(
+            source_partition=data.get("source_partition"),
+            target_partition=data.get("target_partition"),
+            hugepages=data.get("hugepages"),
+            remove_seconds=data.get("remove_seconds"),
+            remove_will_succeed=_bool(data.get("remove_will_succeed"), True),
+            add_seconds=data.get("add_seconds"),
+            add_will_succeed=_bool(data.get("add_will_succeed"), True),
+        )
+        return jsonify({
+            "transfer": transfer.to_public_dict(engine.now()),
+            "state": engine.snapshot(),
+        }), 201
+
     @app.post("/api/pods/<uid>/settings")
     def api_pod_settings(uid: str):
         data = _payload()

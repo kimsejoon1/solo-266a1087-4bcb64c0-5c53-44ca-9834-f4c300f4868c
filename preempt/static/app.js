@@ -9,6 +9,7 @@
   let planCache = null;
   let lastPodsSignature = "";
   let pollTimer = null;
+  let transferSeq = 0;
 
   const $ = (id) => document.getElementById(id);
   const partitionSelect = $("partition-select");
@@ -19,6 +20,16 @@
   const startBtn = $("start-btn");
   const startHint = $("start-hint");
   const flash = $("flash");
+  const transferSource = $("transfer-source");
+  const transferTarget = $("transfer-target");
+  const transferPages = $("transfer-pages");
+  const removeSeconds = $("remove-seconds");
+  const removeOutcome = $("remove-outcome");
+  const addSeconds = $("add-seconds");
+  const addOutcome = $("add-outcome");
+  const transferPreview = $("transfer-preview");
+  const transferBtn = $("transfer-btn");
+  const transferHint = $("transfer-hint");
 
   const STATUS_LABEL = {
     running: "演练中",
@@ -37,7 +48,15 @@
     success: "成功",
     failed: "失败",
     cancelled: "已取消",
+    skipped: "未发起",
   };
+  const TRANSFER_STATE_LABEL = {
+    removing: "等待来源减页回执",
+    adding: "等待目标加页回执",
+    succeeded: "调拨完成",
+    failed: "调拨失败，已恢复",
+  };
+  const STEP_KIND_LABEL = { remove: "内核减页", add: "内核加页" };
 
   function esc(value) {
     return String(value).replace(/[&<>"']/g, (c) => ({
@@ -91,11 +110,19 @@
     const rows = state.partitions.map((p) => {
       const corePct = p.total_cores ? (p.cores_in_use / p.total_cores) * 100 : 0;
       const pagePct = p.total_hugepages ? (p.hugepages_in_use / p.total_hugepages) * 100 : 0;
+      const reserveTags = [];
+      if (p.outgoing_hugepages > 0) {
+        reserveTags.push(`<span class="reserve-tag reserve-out">调出预留 ${p.outgoing_hugepages} 页（不计入可用）</span>`);
+      }
+      if (p.incoming_hugepages > 0) {
+        reserveTags.push(`<span class="reserve-tag reserve-in">调入在途 ${p.incoming_hugepages} 页（未确认）</span>`);
+      }
       return `
         <div class="partition-row ${p.index === Number(partitionSelect.value) ? "is-selected" : ""}">
           <div class="partition-name">
             <strong>NUMA ${p.index}</strong>
             <span class="muted">${p.index === Number(partitionSelect.value) ? "演练分区" : ""}</span>
+            <div class="reserve-tags">${reserveTags.join(" ")}</div>
           </div>
           <div class="meter">
             <div class="meter-label">核 <b>${p.free_cores}</b> 空闲 / ${p.total_cores}
@@ -110,6 +137,23 @@
         </div>`;
     });
     $("partition-table").innerHTML = rows.join("");
+  }
+
+  function renderTransferSelects() {
+    const fill = (select, chosen) => {
+      const current = chosen !== undefined ? String(chosen) : select.value;
+      select.innerHTML = state.partitions.map((p) =>
+        `<option value="${p.index}">NUMA ${p.index}（空闲 ${p.free_hugepages} 大页）</option>`).join("");
+      if (current !== "" && state.partitions.some((p) => String(p.index) === current)) {
+        select.value = current;
+      }
+    };
+    fill(transferSource);
+    fill(transferTarget);
+    if (transferSource.value === transferTarget.value && state.partitions.length > 1) {
+      const others = state.partitions.filter((p) => String(p.index) !== transferSource.value);
+      if (others.length) transferTarget.value = String(others[0].index);
+    }
   }
 
   function podSignature(pods) {
@@ -299,7 +343,15 @@
   function updateStartAvailability() {
     const active = state.has_active_drill;
     startBtn.disabled = active;
-    startHint.textContent = active ? "等待当前演练回执全部到齐后才可再次发起。" : "";
+    const chosen = Number(partitionSelect.value);
+    const outgoing = state.partitions.find((p) => p.index === chosen);
+    if (active) {
+      startHint.textContent = "等待当前演练回执全部到齐后才可再次发起。";
+    } else if (outgoing && outgoing.outgoing_hugepages > 0) {
+      startHint.textContent = `本区有 ${outgoing.outgoing_hugepages} 个大页正在调出，新演练如需这些页请等候调拨结束。`;
+    } else {
+      startHint.textContent = "";
+    }
   }
 
   // ---------------------------------------------------------------- progress
@@ -385,22 +437,183 @@
     if (!state.drills.length) {
       box.className = "history-empty";
       box.innerHTML = "还没有演练记录。";
+    } else {
+      const rows = state.drills.slice().reverse().map((drill) => {
+        const cls = drill.status === "succeeded" ? "ok" : drill.status === "cancelled" ? "bad" : "";
+        return `<tr>
+          <td>${esc(drill.drill_id)}</td>
+          <td>NUMA ${drill.partition_index}</td>
+          <td>${drill.need_cores} 核 / ${drill.need_hugepages} 页</td>
+          <td>${fmt(drill.planned_seconds)} / ${fmt(drill.max_redrain_seconds)} 秒</td>
+          <td><span class="state ${cls ? "state-" + cls : ""}">${STATUS_LABEL[drill.status] || drill.status}</span></td>
+          <td>${fmt(drill.elapsed)} 秒</td>
+        </tr>`;
+      }).join("");
+      box.className = "";
+      box.innerHTML = `<table class="history-table">
+        <thead><tr><th>演练</th><th>分区</th><th>需求</th><th>重转预算/上限</th><th>结果</th><th>用时</th></tr></thead>
+        <tbody>${rows}</tbody></table>`;
+    }
+    renderTransferHistory();
+  }
+
+  // -------------------------------------------------------------- transfers
+  function transferPayload() {
+    return {
+      source_partition: transferSource.value,
+      target_partition: transferTarget.value,
+      hugepages: transferPages.value,
+      remove_seconds: removeSeconds.value,
+      remove_will_succeed: removeOutcome.value,
+      add_seconds: addSeconds.value,
+      add_will_succeed: addOutcome.value,
+    };
+  }
+
+  function renderTransferPreview() {
+    const source = state.partitions.find((p) => String(p.index) === transferSource.value);
+    const target = state.partitions.find((p) => String(p.index) === transferTarget.value);
+    const amount = Number(transferPages.value);
+    transferPreview.className = "plan-preview";
+    if (!source || !target) {
+      transferPreview.innerHTML = "填写后显示可调出余量与校验结果。";
       return;
     }
-    const rows = state.drills.slice().reverse().map((drill) => {
-      const cls = drill.status === "succeeded" ? "ok" : drill.status === "cancelled" ? "bad" : "";
+    if (source.index === target.index) {
+      transferPreview.className = "plan-preview plan-bad";
+      transferPreview.innerHTML = "✗ 来源分区与目标分区不能相同。";
+      return;
+    }
+    // The engine reserves pages for an accepted source drill at admission.
+    const activeSourceDrill = state.drills.find(
+      (d) => d.finished_at === null && d.partition_index === source.index);
+    const reserved = activeSourceDrill ? activeSourceDrill.need_hugepages : 0;
+    const available = source.free_hugepages - reserved;
+    const reserveText = reserved
+      ? `已受理演练预留 <b>${reserved}</b> 大页，可调出 <b>${Math.max(available, 0)}</b> 大页。`
+      : `当前可调出 <b>${available}</b> 大页。`;
+    if (!Number.isFinite(amount) || amount <= 0) {
+      transferPreview.innerHTML = `来源 NUMA ${source.index} 空闲 <b>${source.free_hugepages}</b> 大页；${reserveText}`;
+      return;
+    }
+    if (amount > available) {
+      transferPreview.className = "plan-preview plan-bad";
+      transferPreview.innerHTML = `✗ 来源 NUMA ${source.index} 空闲 ${source.free_hugepages} 大页，${reserveText}
+        无法调出 <b>${amount}</b> 大页。`;
+      return;
+    }
+    transferPreview.className = "plan-preview plan-ok";
+    transferPreview.innerHTML = `✓ 可调出：来源 NUMA ${source.index} → 目标 NUMA ${target.index}，
+      数量 <b>${amount}</b> 大页。${reserveText}
+      <span class="muted">来源确认减页后扣减容量，目标确认加页后才计入目标余量。</span>`;
+  }
+
+  function updateTransferAvailability() {
+    const active = state.active_transfer;
+    transferBtn.disabled = Boolean(active);
+    [transferSource, transferTarget, transferPages, removeSeconds, removeOutcome,
+      addSeconds, addOutcome].forEach((el) => { el.disabled = Boolean(active); });
+    transferHint.textContent = active
+      ? `调拨 ${active.transfer_id} 尚未结束，回执到齐前不能发起新的调拨。` : "";
+  }
+
+  async function startTransfer(event) {
+    event.preventDefault();
+    clearFlash();
+    if (state.active_transfer) {
+      showError("已有一笔调拨尚未结束，请等待回执到齐。");
+      return;
+    }
+    transferBtn.disabled = true;
+    try {
+      await api("POST", "/api/transfers", transferPayload());
+      showInfo("大页调拨已开始，内核减页信号已发出。");
+      await refresh();
+    } catch (error) {
+      showError(error.message);
+    } finally {
+      updateTransferAvailability();
+    }
+  }
+
+  function renderStepRow(step, title) {
+    const result = RESULT_LABEL[step.result] || step.result;
+    const pct = step.delivered ? 100 : step.issued ? 45 : step.skipped ? 100 : 0;
+    return `
+      <div class="req-row result-${esc(step.result)}">
+        <span class="req-name">${esc(title)}</span>
+        <span class="req-sub muted">${step.issued ? `已发出，模拟耗时 ${fmt(step.duration)} 秒`
+          : step.skipped ? "未发起" : "等待上一步确认"}</span>
+        <span class="req-bar"><span style="width:${pct}%"></span></span>
+        <span class="req-result">${result}</span>
+        <span class="req-note muted">${esc(step.receipt_note)}</span>
+      </div>`;
+  }
+
+  function latestTransfer() {
+    return state.transfers.length ? state.transfers[state.transfers.length - 1] : null;
+  }
+
+  function renderTransferProgress() {
+    const transfer = state.active_transfer || latestTransfer();
+    const box = $("transfer-progress");
+    if (!transfer) {
+      box.className = "progress-empty";
+      box.innerHTML = "尚未发起大页调拨。";
+      return;
+    }
+    const isActive = transfer.finished_at === null;
+    const badgeClass = transfer.state === "succeeded" ? "badge-ok"
+      : transfer.state === "failed" ? "badge-bad" : "badge-run";
+    const source = partitionOf(transfer.source_partition);
+    const target = partitionOf(transfer.target_partition);
+    const headroom = source && target
+      ? `来源 NUMA ${source.index} 当前余量 <b>${source.free_hugepages}</b> 大页；
+         目标 NUMA ${target.index} 当前余量 <b>${target.free_hugepages}</b> 大页
+         （本批 ${transfer.hugepages} 页确认加页后才计入）`
+      : "";
+    box.className = "progress";
+    box.innerHTML = `
+      <div class="progress-head">
+        <div>
+          <h3>${esc(transfer.transfer_id)} · NUMA ${transfer.source_partition} → NUMA ${transfer.target_partition}
+            · ${transfer.hugepages} 个 2 MiB 大页</h3>
+          <span class="badge ${badgeClass}">${TRANSFER_STATE_LABEL[transfer.state] || transfer.state}</span>
+          ${isActive ? '<span class="badge badge-run">调拨进行中</span>' : ""}
+        </div>
+        <div class="timing">
+          <span>调拨用时 <b>${fmt(transfer.elapsed)}</b> 秒</span>
+        </div>
+      </div>
+      <div class="req-list">
+        ${renderStepRow(transfer.remove_step, `来源分区 ${transfer.source_partition} · ${STEP_KIND_LABEL.remove}`)}
+        ${renderStepRow(transfer.add_step, `目标分区 ${transfer.target_partition} · ${STEP_KIND_LABEL.add}`)}
+      </div>
+      <div class="reserve-line">${headroom}</div>
+      <div class="note-line">${esc(transfer.note)}</div>`;
+  }
+
+  function renderTransferHistory() {
+    const box = $("transfer-history");
+    if (!state.transfers.length) {
+      box.className = "history-empty";
+      box.innerHTML = "还没有调拨记录。";
+      return;
+    }
+    const rows = state.transfers.slice().reverse().map((t) => {
+      const cls = t.state === "succeeded" ? "ok" : t.state === "failed" ? "bad" : "";
       return `<tr>
-        <td>${esc(drill.drill_id)}</td>
-        <td>NUMA ${drill.partition_index}</td>
-        <td>${drill.need_cores} 核 / ${drill.need_hugepages} 页</td>
-        <td>${fmt(drill.planned_seconds)} / ${fmt(drill.max_redrain_seconds)} 秒</td>
-        <td><span class="state ${cls ? "state-" + cls : ""}">${STATUS_LABEL[drill.status] || drill.status}</span></td>
-        <td>${fmt(drill.elapsed)} 秒</td>
+        <td>${esc(t.transfer_id)}</td>
+        <td>NUMA ${t.source_partition} → NUMA ${t.target_partition}</td>
+        <td>${t.hugepages} 页</td>
+        <td>${fmt(t.remove_step.duration)} / ${fmt(t.add_step.duration)} 秒</td>
+        <td><span class="state ${cls ? "state-" + cls : ""}">${TRANSFER_STATE_LABEL[t.state] || t.state}</span></td>
+        <td>${fmt(t.elapsed)} 秒</td>
       </tr>`;
     }).join("");
     box.className = "";
     box.innerHTML = `<table class="history-table">
-      <thead><tr><th>演练</th><th>分区</th><th>需求</th><th>重转预算/上限</th><th>结果</th><th>用时</th></tr></thead>
+      <thead><tr><th>调拨</th><th>方向</th><th>数量</th><th>减页/加页耗时</th><th>结果</th><th>用时</th></tr></thead>
       <tbody>${rows}</tbody></table>`;
   }
 
@@ -417,11 +630,15 @@
       return;
     }
     renderPartitions();
+    renderTransferSelects();
     renderPods(false);
     renderProgress();
+    renderTransferProgress();
     renderHistory();
+    renderTransferPreview();
     updateStartAvailability();
-    if (state.has_active_drill) {
+    updateTransferAvailability();
+    if (state.has_active_drill || state.active_transfer) {
       schedulePoll(500);
     } else {
       schedulePoll(2000);
@@ -442,10 +659,14 @@
   function applyState(next) {
     state = next;
     renderPartitions();
+    renderTransferSelects();
     renderPods(true);
     renderProgress();
+    renderTransferProgress();
     renderHistory();
+    renderTransferPreview();
     updateStartAvailability();
+    updateTransferAvailability();
   }
 
   // ----------------------------------------------------------------- events
@@ -460,8 +681,15 @@
   });
   $("drill-form").addEventListener("submit", startDrill);
 
+  $("transfer-form").addEventListener("submit", startTransfer);
+  [transferSource, transferTarget, transferPages, removeSeconds, removeOutcome,
+    addSeconds, addOutcome].forEach((el) => {
+    el.addEventListener("input", renderTransferPreview);
+    el.addEventListener("change", renderTransferPreview);
+  });
+
   $("reset-btn").addEventListener("click", async () => {
-    if (!confirm("恢复模拟节点到初始状态？将清空演练记录和所有 Pod 状态。")) return;
+    if (!confirm("恢复模拟节点到初始状态？将清空演练与未完成的调拨记录，并恢复各区初始容量。")) return;
     try {
       const next = await api("POST", "/api/reset");
       selected.clear();
@@ -477,5 +705,6 @@
   // -------------------------------------------------------------- bootstrap
   applyState(engineState);
   schedulePreview();
+  renderTransferPreview();
   schedulePoll(1000);
 })();

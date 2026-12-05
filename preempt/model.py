@@ -36,6 +36,13 @@ class EmergencyState(str, enum.Enum):
     RUNNING = "running"        # all stops succeeded and pod was launched
 
 
+class TransferState(str, enum.Enum):
+    REMOVING = "removing"      # source remove receipt pending, capacity untouched
+    ADDING = "adding"          # source remove confirmed; target add receipt pending
+    SUCCEEDED = "succeeded"    # target add confirmed; pages now in target headroom
+    FAILED = "failed"          # a step failed; both partitions were restored
+
+
 class ValidationError(ValueError):
     """A drill/settings submission that the engine refuses."""
 
@@ -112,6 +119,15 @@ class Partition:
     total_hugepages: int
     cores_in_use: int = 0
     hugepages_in_use: int = 0
+    # Seed capacities restored by engine.reset() after a huge-page transfer.
+    seed_total_cores: int | None = None
+    seed_total_hugepages: int | None = None
+
+    def __post_init__(self) -> None:
+        if self.seed_total_cores is None:
+            self.seed_total_cores = self.total_cores
+        if self.seed_total_hugepages is None:
+            self.seed_total_hugepages = self.total_hugepages
 
     @property
     def free_cores(self) -> int:
@@ -253,4 +269,99 @@ class Drill:
             "request_count": len(self.requests),
             "note": self.note,
             "requests": [r.to_public_dict() for r in self.requests.values()],
+        }
+
+
+@dataclass
+class TransferStep:
+    """One simulated kernel operation of a huge-page transfer.
+
+    ``kind`` is ``"remove"`` (source frees pages) or ``"add"`` (target gains
+    pages).  Times are on the engine clock; the add step is scheduled up front
+    but skipped when the remove receipt fails.
+    """
+
+    kind: str
+    accept_at: float
+    finish_at: float
+    will_succeed: bool
+    issued: bool = False
+    delivered: bool = False
+    delivered_at: float | None = None
+    skipped: bool = False
+    receipt_note: str = ""
+
+    @property
+    def duration(self) -> float:
+        return self.finish_at - self.accept_at
+
+    def to_public_dict(self) -> dict:
+        if self.skipped:
+            result = "skipped"
+        elif self.delivered:
+            result = "success" if self.will_succeed else "failed"
+        elif self.issued:
+            result = "in_flight"
+        else:
+            result = "queued"
+        return {
+            "kind": self.kind,
+            "accept_at": self.accept_at,
+            "finish_at": self.finish_at,
+            "duration": self.duration,
+            "will_succeed": self.will_succeed,
+            "issued": self.issued,
+            "delivered": self.delivered,
+            "delivered_at": self.delivered_at,
+            "skipped": self.skipped,
+            "result": result,
+            "receipt_note": self.receipt_note,
+        }
+
+
+@dataclass
+class PageTransfer:
+    """A batch of 2 MiB huge pages moved from one NUMA partition to another.
+
+    Capacity only leaves the source when the remove receipt confirms it; the
+    pages only count towards target headroom when the add receipt confirms.
+    Any failure restores both partitions' original capacities.
+    """
+
+    transfer_id: str
+    source_partition: int
+    target_partition: int
+    hugepages: int
+    remove_step: TransferStep
+    add_step: TransferStep
+    started_at: float
+    finished_at: float | None = None
+    state: TransferState = TransferState.REMOVING
+    note: str = ""
+
+    @property
+    def finished(self) -> bool:
+        return self.finished_at is not None
+
+    @property
+    def remove_done(self) -> bool:
+        return self.remove_step.delivered or self.remove_step.skipped
+
+    def elapsed(self, now: float) -> float:
+        end = self.finished_at if self.finished_at is not None else now
+        return max(0.0, end - self.started_at)
+
+    def to_public_dict(self, now: float) -> dict:
+        return {
+            "transfer_id": self.transfer_id,
+            "source_partition": self.source_partition,
+            "target_partition": self.target_partition,
+            "hugepages": self.hugepages,
+            "state": self.state.value,
+            "started_at": self.started_at,
+            "finished_at": self.finished_at,
+            "elapsed": self.elapsed(now),
+            "note": self.note,
+            "remove_step": self.remove_step.to_public_dict(),
+            "add_step": self.add_step.to_public_dict(),
         }
