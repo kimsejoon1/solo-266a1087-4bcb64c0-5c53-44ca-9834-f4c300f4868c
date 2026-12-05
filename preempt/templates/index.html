@@ -1,0 +1,85 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Kubernetes 转码 Pod 抢占演练</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+  <header class="topbar">
+    <div>
+      <h1>Kubernetes 转码 Pod 抢占演练台</h1>
+      <p class="sub">模拟节点 · 同一 NUMA 分区内低优先级 Pod 停机 · 全部成功后才启动紧急 Pod</p>
+    </div>
+    <div class="topbar-actions">
+      <span id="conn-badge" class="badge badge-muted">连接中…</span>
+      <button id="reset-btn" type="button" class="btn btn-ghost" title="恢复模拟节点到初始状态">恢复初始状态</button>
+    </div>
+  </header>
+
+  <div id="flash" class="flash" role="alert" hidden></div>
+
+  <main class="layout">
+    <section class="card" id="form-card">
+      <h2><span class="step">1</span> 紧急 Pod 需求</h2>
+      <p class="hint">填写紧急 Pod 所需的 CPU 核数、大页数与可接受的重转时长上限。停机只会在所选 NUMA 分区内进行。</p>
+      <form id="drill-form" autocomplete="off">
+        <div class="field-grid">
+          <label class="field">
+            <span>NUMA 分区</span>
+            <select id="partition-select" name="partition_index" required>
+              {% for p in state.partitions %}
+              <option value="{{ p.index }}">{{ p.index }} 区（空闲 {{ p.free_cores }} 核 / {{ p.free_hugepages }} 大页）</option>
+              {% endfor %}
+            </select>
+          </label>
+          <label class="field">
+            <span>所需 CPU 核数</span>
+            <input id="need-cores" name="need_cores" type="number" min="1" step="1" value="12" required>
+          </label>
+          <label class="field">
+            <span>所需大页数 (2 MiB)</span>
+            <input id="need-hugepages" name="need_hugepages" type="number" min="0" step="1" value="4" required>
+          </label>
+          <label class="field">
+            <span>重转时长上限（秒）</span>
+            <input id="max-redrain" name="max_redrain_seconds" type="number" min="1" step="0.1" value="10" required>
+          </label>
+        </div>
+        <div id="plan-preview" class="plan-preview" aria-live="polite">
+          勾选拟停 Pod 后显示校验结果。
+        </div>
+        <div class="form-actions">
+          <button id="start-btn" type="submit" class="btn btn-danger">开始抢占演练</button>
+          <span class="hint" id="start-hint"></span>
+        </div>
+      </form>
+    </section>
+
+    <section class="card" id="pods-card">
+      <h2><span class="step">2</span> 模拟工作节点 · 拟停 Pod</h2>
+      <p class="hint">仅同分区、低优先级且运行中的 Pod 可勾选。可逐行调整模拟停机耗时与成败，演练开始前生效。</p>
+      <div id="pod-groups"></div>
+    </section>
+
+    <section class="card wide" id="progress-card">
+      <h2><span class="step">3</span> 停机进度与分区余量</h2>
+      <div id="drill-progress" class="progress-empty">尚未发起演练。</div>
+    </section>
+
+    <section class="card wide" id="partitions-card">
+      <h2>NUMA 分区余量</h2>
+      <div id="partition-table"></div>
+    </section>
+
+    <section class="card wide" id="history-card">
+      <h2>演练记录</h2>
+      <div id="drill-history" class="history-empty">还没有演练记录。</div>
+    </section>
+  </main>
+
+  <script id="initial-state" type="application/json">{{ state | tojson }}</script>
+  <script src="{{ url_for('static', filename='app.js') }}"></script>
+</body>
+</html>
